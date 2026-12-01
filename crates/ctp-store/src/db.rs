@@ -3,6 +3,7 @@ use crate::schema;
 use ctp_core::date::now_iso;
 use ctp_core::rate::Rate;
 use rusqlite::{Connection, OptionalExtension};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// 打开文件库并完成 PRAGMA 设置（外键、WAL、忙等待）。
 pub fn open(path: &str) -> Result<Connection> {
@@ -37,6 +38,12 @@ fn configure(conn: &Connection) -> Result<()> {
     // 旧文件内容仍以明文留在文件里（默认 secure_delete = OFF），用十六进制工具就能捞出来。
     // 打开即清零，配合 `compact` 一起用：前者管「内容不残留」，后者管「文件缩回去」。
     conn.pragma_update(None, "secure_delete", "ON")?;
+    // R-85：SQLite 默认页缓存只有 2 MB、mmap 关闭，而台账 / 拨款的四个视图每次刷新
+    // 都要重扫整表。这三个都是**连接级**设置，后台导入 / 导出线程每次 `open` 也会生效。
+    // 只影响读性能与内存占用，不改变持久化级别（synchronous 仍为 FULL）。
+    conn.pragma_update(None, "cache_size", -65536)?; // 负数 = KiB，即 64 MB
+    conn.pragma_update(None, "mmap_size", 268_435_456_i64)?; // 256 MB 地址空间，按需映射
+    conn.pragma_update(None, "temp_store", "MEMORY")?; // ORDER BY / 临时表走内存
     Ok(())
 }
 
@@ -184,8 +191,28 @@ pub fn insert_audit_log(
             now_iso()
         ],
     )?;
-    let _ = prune_audit_log(conn);
+    // R-85：裁剪口径从「每条日志都 COUNT」改为「每 N 条一次」。
+    // 批量导入每行都会写一条日志，原来千行导入要做千次全表计数（上限 5 万行），
+    // 与「逐行事务」叠加后成为导入耗时的主要放大项。裁剪晚几条不影响正确性。
+    let tick = AUDIT_WRITE_TICK.fetch_add(1, Ordering::Relaxed) + 1;
+    if tick.is_multiple_of(AUDIT_PRUNE_EVERY) {
+        let _ = prune_audit_log(conn);
+    }
     Ok(())
+}
+
+/// 审计裁剪的触发间隔（R-85）：每写这么多条日志才做一次 `COUNT(*)`。
+pub const AUDIT_PRUNE_EVERY: u32 = 200;
+
+/// 进程内写日志计数。只用于触发裁剪，不做任何持久化，也不参与业务判定。
+static AUDIT_WRITE_TICK: AtomicU32 = AtomicU32::new(0);
+
+/// 启动时裁一次：旧库可能已超过保留上限，而进程内计数从 0 开始。
+///
+/// 与「每 N 条裁一次」互补 —— 前者管存量，后者管增量。失败只是这次没裁，
+/// 不影响启动，也不影响日志条目本身。
+pub fn prune_audit_log_now(conn: &Connection) -> Result<()> {
+    prune_audit_log(conn)
 }
 
 /// 超上限才裁：先 count（走索引，毫秒级），避免每次写入都跑一条带 OFFSET 的删除。
@@ -222,6 +249,51 @@ mod tests {
             .query_row("PRAGMA secure_delete", [], |r| r.get(0))
             .unwrap();
         assert_eq!(secure, 1, "附件删掉后旧字节不能留在库文件里");
+    }
+
+    /// R-85：读优化三项是连接级配置；`mmap_size` 对内存库无效，只校验能设下去的两项。
+    /// 同时确认没有为性能把持久化级别降回 NORMAL。
+    #[test]
+    fn 读优化_pragma_生效且不牺牲持久化() {
+        let conn = open_in_memory().unwrap();
+        let cache: i64 = conn
+            .query_row("PRAGMA cache_size", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cache, -65536, "64 MB 页缓存：负数表示 KiB");
+        let temp: i64 = conn
+            .query_row("PRAGMA temp_store", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(temp, 2, "MEMORY=2，ORDER BY 不落临时文件");
+        let sync: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync, 2, "读优化不得顺手把 synchronous 降成 NORMAL");
+    }
+
+    /// R-85：启动时裁剪入口可在未超限的库上安全调用，不改动任何日志。
+    #[test]
+    fn 启动裁剪对未超限的库是空操作() {
+        let mut conn = open_in_memory().unwrap();
+        init_schema(&mut conn).unwrap();
+        for i in 0..3 {
+            insert_audit_log(
+                &conn,
+                "ct_contract",
+                &format!("CT-{i}"),
+                None,
+                "CREATE",
+                None,
+                "t",
+            )
+            .unwrap();
+        }
+        prune_audit_log_now(&conn).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sys_audit_log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 3, "未超过保留上限时不得删除任何日志");
+        // 常量本身就说明它是「稀疏触发」：每条日志都裁一次等于没改。
+        const { assert!(AUDIT_PRUNE_EVERY > 1) };
     }
 
     /// 建库幂等：重复执行不覆盖 sys_meta、不丢日志、不重建视图打断读取。

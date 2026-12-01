@@ -9,6 +9,8 @@ use ctp_core::contract::ContractStatus;
 use ctp_core::money::Money;
 use eframe::egui::{self, RichText};
 use egui_extras::{Column, TableBuilder};
+use std::collections::HashMap;
+use std::rc::Rc;
 
 /// R-64：台账可排序的四个字段。排序状态是**单一值**（字段 + 方向），换字段即覆盖旧字段，
 /// 所以不可能出现「两个字段同时生效」或「旧列箭头没清掉」。
@@ -395,24 +397,6 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
                 widgets::card(&p).show(ui, |ui| {
                     ui.set_width(table_w - 34.0);
                     let card_w = ui.available_width();
-                    let rows = filtered_summaries(app);
-
-                    if rows.is_empty() {
-                        // R-61：空列表不会再有落位 / 预修正对象，清掉残留，避免筛选变化后误用旧坐标
-                        app.pending_expand_settle = None;
-                        app.pending_offset_fix = None;
-                        widgets::empty_state(ui, &p, "没有符合条件的合同");
-                        return;
-                    }
-
-                    // R-66：右侧栏始终可见 —— 没有选中任何合同时，焦点默认落在当前列表首行，
-                    // 保证进页面就能看到一份合同。已选中（哪怕被搜索 / 状态筛选隐藏）时不动，
-                    // 避免用户正在看的那份合同被悄悄换掉。
-                    if let Some(id) = initial_focus(&rows, app.selected.as_deref()) {
-                        if app.selected.as_deref() != Some(id.as_str()) {
-                            app.select(&id);
-                        }
-                    }
 
                     // 右侧详情卡会把表格压窄：按「列宽需求」逐级降列，
                     // 避免固定列宽总和超出卡片，把详情卡挤出窗口右边界。
@@ -470,7 +454,28 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
                     } else {
                         LedgerColumns::FULL
                     };
-                    let result = ReportResult::contract_ledger(&rows, visible);
+                    // R-85：筛选词 / 状态 / 排序 / 列集都没变时直接复用上一帧的整帧结果。
+                    // 缓存用 `Rc` 借出，绘制期间仍可继续可变借用 `App` 的交互字段。
+                    let cache = ledger_view(app, visible);
+                    let rows = cache.rows.as_slice();
+                    let result = &cache.result;
+
+                    if rows.is_empty() {
+                        // R-61：空列表不会再有落位 / 预修正对象，清掉残留，避免筛选变化后误用旧坐标
+                        app.pending_expand_settle = None;
+                        app.pending_offset_fix = None;
+                        widgets::empty_state(ui, &p, "没有符合条件的合同");
+                        return;
+                    }
+
+                    // R-66：右侧栏始终可见 —— 没有选中任何合同时，焦点默认落在当前列表首行，
+                    // 保证进页面就能看到一份合同。已选中（哪怕被搜索 / 状态筛选隐藏）时不动，
+                    // 避免用户正在看的那份合同被悄悄换掉。
+                    if let Some(id) = initial_focus(rows, app.selected.as_deref()) {
+                        if app.selected.as_deref() != Some(id.as_str()) {
+                            app.select(&id);
+                        }
+                    }
 
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
@@ -535,17 +540,8 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
                                 let row_top = ui.cursor().top();
                                 // 本行面板的底边：没有展开面板时为 None（R-62）
                                 let mut panel_bottom: Option<f32> = None;
-                                // 本行所有显示文本来自 ReportResult；交互仍按列语义绘制
-                                let cells = &result.rows[idx];
-                                let text_of = |key: &str| -> String {
-                                    result
-                                        .columns
-                                        .iter()
-                                        .position(|c| c.key == key)
-                                        .and_then(|i| cells.get(i))
-                                        .map(|c| c.display())
-                                        .unwrap_or_default()
-                                };
+                                // 本行所有显示文本来自缓存（R-85：已按列下标物化，
+                                // 不再逐格线性查列、也不再每帧分配字符串）；交互仍按列语义绘制。
                                 let selected = app.selected.as_deref() == Some(&s.contract_id);
                                 let expanded =
                                     app.expanded_contract.as_deref() == Some(&s.contract_id);
@@ -588,7 +584,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
                                             table_cell(ui, c_no, false, |ui| {
                                                 // R-60：合同编号不再承担任何点击交互，
                                                 // 也不再使用主色，避免看起来仍像链接
-                                                let mut txt = RichText::new(text_of("contract_no"))
+                                                let mut txt = RichText::new(cache.text(idx, "contract_no"))
                                                     .size(12.5)
                                                     .color(p.text);
                                                 if selected {
@@ -597,7 +593,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
                                                 ui.label(txt);
                                             });
                                             table_cell(ui, name_w, false, |ui| {
-                                                let cname = text_of("contract_name");
+                                                let cname = cache.text(idx, "contract_name");
                                                 // R-56：草稿视为「未生效」，名称用警示色；
                                                 // 选中态仍用主色（交互反馈优先），其余状态不变。
                                                 let name_color = if selected {
@@ -610,7 +606,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
                                                 // R-60：名称改为「查看详情」入口，展开标记已移到累计已付
                                                 let r = widgets::marquee_sense(
                                                     ui,
-                                                    &cname,
+                                                    cname,
                                                     (name_w - 8.0).max(20.0),
                                                     12.5,
                                                     name_color,
@@ -682,7 +678,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
                                                 });
                                                 table_cell(ui, c_amount, true, |ui| {
                                                     ui.label(
-                                                        RichText::new(text_of("total_amount"))
+                                                        RichText::new(cache.text(idx, "total_amount"))
                                                             .size(12.5)
                                                             .color(p.text),
                                                     );
@@ -691,7 +687,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
                                             if !tight_cols {
                                                 table_cell(ui, c_audit, true, |ui| {
                                                     ui.label(
-                                                        RichText::new(text_of("audit_price"))
+                                                        RichText::new(cache.text(idx, "audit_price"))
                                                             .size(12.5)
                                                             .color(if s.is_audited {
                                                                 p.text
@@ -702,7 +698,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
                                                 });
                                                 table_cell(ui, c_delivery, false, |ui| {
                                                     ui.label(
-                                                        RichText::new(text_of("delivery_date"))
+                                                        RichText::new(cache.text(idx, "delivery_date"))
                                                             .size(12.0)
                                                             .color(if s.delivery_date.is_some() {
                                                                 p.text
@@ -720,7 +716,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
                                                 let amount = ui
                                                     .add(
                                                         egui::Label::new(
-                                                            RichText::new(text_of("paid_amount"))
+                                                            RichText::new(cache.text(idx, "paid_amount"))
                                                                 .size(12.5)
                                                                 .color(p.text),
                                                         )
@@ -767,15 +763,15 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
                                                 };
                                                 widgets::bar(ui, &p, frac, color, 82.0, 7.0);
                                                 ui.label(
-                                                    RichText::new(text_of("pay_rate"))
+                                                    RichText::new(cache.text(idx, "pay_rate"))
                                                         .size(11.5)
                                                         .color(p.text_muted),
                                                 );
                                             });
                                             table_cell(ui, c_status, false, |ui| {
                                                 let (_, tone) = project_status(s);
-                                                let st = text_of("project_status");
-                                                widgets::badge(ui, &p, &st, tone);
+                                                let st = cache.text(idx, "project_status");
+                                                widgets::badge(ui, &p, st, tone);
                                             });
                                         });
                                     });
@@ -1070,6 +1066,96 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
     if let Some(cid) = print_material {
         app.open_material_print(&cid);
     }
+}
+
+/// 台账页的整帧缓存（R-85）。
+///
+/// 屏幕表格、合计行与导出共用同一份 `ReportResult`，它只在「搜索词 / 项目状态 /
+/// 排序 / 可见列集」变化或数据刷新后才需要重建；其余帧直接复用，不再每帧
+/// 「筛选 → 全量克隆 → 排序 → 建报表」。
+///
+/// `texts` 把每格 `Cell::display()` 提前物化，`col_index` 把列 key 映射成下标：
+/// 绘制时只做一次下标取值，既不再逐格线性 `position`，也不再有每帧的字符串分配。
+pub struct LedgerCache {
+    key: LedgerCacheKey,
+    pub rows: Vec<ctp_core::ledger::ContractSummary>,
+    pub result: ReportResult,
+    texts: Vec<Vec<String>>,
+    col_index: HashMap<&'static str, usize>,
+}
+
+/// 缓存键：这四项任一变化就必须重建；`refresh()` 会直接清空整个缓存。
+#[derive(Clone, PartialEq, Eq)]
+struct LedgerCacheKey {
+    visible: LedgerColumns,
+    /// 已去首尾空白并转小写，与 `filtered_summaries` 的匹配口径一致
+    search: String,
+    status: Option<ContractStatus>,
+    sort: Option<(LedgerSortKey, bool)>,
+}
+
+impl LedgerCacheKey {
+    fn of(app: &App, visible: LedgerColumns) -> Self {
+        Self {
+            visible,
+            search: app.search.trim().to_lowercase(),
+            status: app.status_filter,
+            sort: app.ledger_sort,
+        }
+    }
+}
+
+impl LedgerCache {
+    fn build(app: &App, visible: LedgerColumns, key: LedgerCacheKey) -> Self {
+        let rows = filtered_summaries(app);
+        let result = ReportResult::contract_ledger(&rows, visible);
+        let texts: Vec<Vec<String>> = result
+            .rows
+            .iter()
+            .map(|cells| cells.iter().map(|c| c.display()).collect())
+            .collect();
+        let col_index = result
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.key, i))
+            .collect();
+        Self {
+            key,
+            rows,
+            result,
+            texts,
+            col_index,
+        }
+    }
+
+    /// 第 `row` 行、列 key 为 `key` 的显示文本；列被窄屏降掉或行越界时返回空串
+    /// （与原先 `position(..).and_then(..).unwrap_or_default()` 的行为一致）。
+    pub fn text(&self, row: usize, key: &str) -> &str {
+        self.col_index
+            .get(key)
+            .and_then(|&ci| self.texts.get(row).and_then(|r| r.get(ci)))
+            .map(|s| s.as_str())
+            .unwrap_or("")
+    }
+}
+
+/// 取台账缓存：键不变直接复用，变了才重建。用 `Rc` 借出缓存，
+/// 绘制期间仍可继续可变借用 `App` 的选中 / 展开 / 滚动字段。
+pub fn ledger_view(app: &mut App, visible: LedgerColumns) -> Rc<LedgerCache> {
+    let key = LedgerCacheKey::of(app, visible);
+    let stale = app
+        .ledger_cache
+        .as_ref()
+        .map(|c| c.key != key)
+        .unwrap_or(true);
+    if stale {
+        app.ledger_cache = Some(Rc::new(LedgerCache::build(app, visible, key)));
+    }
+    app.ledger_cache
+        .as_ref()
+        .expect("缓存刚构建过，必然存在")
+        .clone()
 }
 
 /// 当前搜索词 + 项目状态筛选后的合同行（屏幕表格与导出共用同一份筛选结果）。

@@ -183,14 +183,20 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
     let mut clear_sel = false;
     let mut sel_toggle: Vec<(String, bool)> = Vec::new();
 
-    let mut recent: Vec<RecentRow> = app
+    // R-85：`payments` 由 `list_payments` 按 (pay_date, payment_no) **升序**装载，
+    // 而这里只显示最近 8 条 —— 直接倒序取 8 条即可。原来先全表映射成 `RecentRow`
+    // （每笔克隆 4 个 String）、再对全表排序、最后才 take(8)，两次全量工作纯属浪费。
+    // 合同名 / 承包单位改用 `summary_index` 的 O(1) 命中，不再逐笔线性 find。
+    let recent: Vec<RecentRow> = app
         .payments
         .iter()
+        .rev()
+        .take(RECENT_ROWS)
         .map(|pm| {
             let s = app
-                .summaries
-                .iter()
-                .find(|s| s.contract_id == pm.contract_id);
+                .summary_index
+                .get(&pm.contract_id)
+                .and_then(|&i| app.summaries.get(i));
             let cname = s
                 .map(|s| s.contract_name.clone())
                 .unwrap_or_else(|| "—".into());
@@ -209,7 +215,6 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
             )
         })
         .collect();
-    recent.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
     // 只勾最近 8 条里未作废的单据；顺序与列表一致，批量打印按此顺序成页
     let payable_ids: Vec<String> = recent
         .iter()

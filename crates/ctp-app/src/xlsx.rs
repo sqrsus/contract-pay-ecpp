@@ -89,25 +89,38 @@ pub fn write_report(result: &ReportResult, path: &Path, operator: &str) -> Resul
     let first_data_row = HEADER_ROWS;
     let last_data_row = first_data_row + result.rows.len() as u32; // 开区间
 
+    // R-85：格式对象按列预建一次（列数 ≤ 8），循环里按下标取引用。
+    // 原来每格都 `cell_format(...)` 新建一个 Format，8000 格就是 8000 次构造。
+    // 合计行需要另一套（加粗 + 底色），所以两套都先建好。
+    let data_formats: Vec<Format> = result
+        .columns
+        .iter()
+        .map(|c| cell_format(c.kind, false))
+        .collect();
+    let total_formats: Vec<Format> = result
+        .columns
+        .iter()
+        .map(|c| cell_format(c.kind, true))
+        .collect();
+
     // 数据行
     for (ri, row) in result.rows.iter().enumerate() {
         let r = first_data_row + ri as u32;
         for (ci, cell) in row.iter().enumerate() {
             let c = ci as u16;
-            let kind = result.columns[ci].kind;
-            let fmt = cell_format(kind, false);
+            let fmt = &data_formats[ci];
             match cell {
                 Cell::Text(_) => ws
-                    .write_string_with_format(r, c, cell.display(), &fmt)
+                    .write_string_with_format(r, c, cell.display(), fmt)
                     .map_err(xerr)?,
                 Cell::Integer(v) => ws
-                    .write_number_with_format(r, c, *v as f64, &fmt)
+                    .write_number_with_format(r, c, *v as f64, fmt)
                     .map_err(xerr)?,
                 Cell::Money(_) => ws
-                    .write_number_with_format(r, c, cell.yuan().unwrap_or(0.0), &fmt)
+                    .write_number_with_format(r, c, cell.yuan().unwrap_or(0.0), fmt)
                     .map_err(xerr)?,
                 Cell::Rate(_, bp) => ws
-                    .write_number_with_format(r, c, *bp as f64 / 100.0, &fmt)
+                    .write_number_with_format(r, c, *bp as f64 / 100.0, fmt)
                     .map_err(xerr)?,
             };
         }
@@ -120,23 +133,23 @@ pub fn write_report(result: &ReportResult, path: &Path, operator: &str) -> Resul
     for (ci, cell) in result.totals.iter().enumerate() {
         let c = ci as u16;
         let kind = result.columns[ci].kind;
-        let fmt = cell_format(kind, true);
+        let fmt = &total_formats[ci];
         match kind {
             ColumnKind::Integer | ColumnKind::Money => {
                 let n = match cell {
                     Cell::Money(_) => cell.yuan().unwrap_or(0.0),
                     _ => cell.integer().unwrap_or(0) as f64,
                 };
-                ws.write_number_with_format(total_row, c, n, &fmt)
+                ws.write_number_with_format(total_row, c, n, fmt)
                     .map_err(xerr)?;
             }
             ColumnKind::Rate => {
                 let bp = cell.rate_bp().unwrap_or(0);
-                ws.write_number_with_format(total_row, c, bp as f64 / 100.0, &fmt)
+                ws.write_number_with_format(total_row, c, bp as f64 / 100.0, fmt)
                     .map_err(xerr)?;
             }
             ColumnKind::Text => {
-                ws.write_string_with_format(total_row, c, cell.display(), &fmt)
+                ws.write_string_with_format(total_row, c, cell.display(), fmt)
                     .map_err(xerr)?;
             }
         }

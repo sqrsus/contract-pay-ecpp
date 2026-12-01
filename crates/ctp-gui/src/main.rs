@@ -172,7 +172,7 @@ enum BgEvent {
     Done(BgDone),
 }
 
-/// 后台任务的最终结果。错误一律先转成 `String` 再跨线程传，避免服务层错误类型外泄。
+/// 后台任务的最终结果。错误一律先转成可跨线程的类型再传，避免服务层错误类型外泄。
 enum BgDone {
     Import {
         kind: BatchImport,
@@ -183,12 +183,27 @@ enum BgDone {
         path: PathBuf,
         result: Result<usize, String>,
     },
+    /// 打印预览的版面数据。`PrintError` 全变体都是字符串，可安全跨线程；
+    /// 保留原类型是为了回 UI 线程后仍能走统一失败分类（`classify_print_failure`）。
+    Print {
+        result: Result<Vec<ctp_app::paper::Voucher>, ctp_app::print::PrintError>,
+    },
 }
 
 /// 正在执行的后台任务类别，只供遮罩显示文案。
 enum BgJob {
-    Import { kind: BatchImport, path: PathBuf },
-    Export { title: String, path: PathBuf },
+    Import {
+        kind: BatchImport,
+        path: PathBuf,
+    },
+    Export {
+        title: String,
+        path: PathBuf,
+    },
+    /// 批量打印的取数阶段（不出纸）。出纸仍留在 UI 线程：`PrintDlgW` 需要主窗口句柄。
+    Print {
+        count: usize,
+    },
 }
 
 impl BgJob {
@@ -196,17 +211,19 @@ impl BgJob {
         match self {
             BgJob::Import { kind, .. } => kind.busy_text().to_string(),
             BgJob::Export { title, .. } => format!("正在导出「{title}」…"),
+            BgJob::Print { count } => format!("正在准备 {count} 张拨款单…"),
         }
     }
 
-    /// 遮罩上显示当前文件名，避免同时有多个任务时用户不知道在处理哪份文件。
+    /// 遮罩上显示当前文件名 / 对象，避免同时有多个任务时用户不知道在处理哪一份。
     fn file_name(&self) -> String {
-        let path = match self {
-            BgJob::Import { path, .. } | BgJob::Export { path, .. } => path,
-        };
-        path.file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.to_string_lossy().into_owned())
+        match self {
+            BgJob::Import { path, .. } | BgJob::Export { path, .. } => path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned()),
+            BgJob::Print { count } => format!("共 {count} 张"),
+        }
     }
 }
 
@@ -245,6 +262,9 @@ pub struct App {
     bg: Option<BgTask>,
 
     pub summaries: Vec<ContractSummary>,
+    /// `contract_id → summaries 下标`。随 `refresh()` 重建，供总览「最近拨款」、合同下拉等
+    /// 需要「按 id 找合同」的地方 O(1) 命中，避免每帧对全量合同做线性 `find`（R-85）。
+    pub summary_index: std::collections::HashMap<String, usize>,
     pub projects: Vec<Project>,
     pub contractors: Vec<Contractor>,
     /// 历史合同里出现过的甲方名称（甲方联想输入的兜底候选）
@@ -283,6 +303,10 @@ pub struct App {
     pub ledger_sort: Option<(LedgerSortKey, bool)>,
     /// 下一次绘制把台账列表滚回顶部。排序变化时置位（R-64）
     pub ledger_scroll_top: bool,
+    /// 合同台账整帧缓存（R-85）：筛选词 / 状态 / 排序 / 列集不变时直接复用，
+    /// 不再每帧「筛选 → 克隆 → 排序 → 建报表 → 逐格字符串」。`refresh()` 会清空它。
+    /// 用 `Rc` 是为了在绘制时把缓存借出来，同时仍能可变借用 `App` 的交互字段。
+    pub ledger_cache: Option<std::rc::Rc<crate::screens::contracts::LedgerCache>>,
 
     pub pay_contract: Option<String>,
     /// 拨款管理页合同下拉的筛选词。它只是过滤条件，选中哪份合同以 `pay_contract` 为准（R-53）
@@ -462,6 +486,7 @@ impl App {
             data_warning: None,
             bg: None,
             summaries: Vec::new(),
+            summary_index: std::collections::HashMap::new(),
             projects: Vec::new(),
             contractors: Vec::new(),
             party_a_names: Vec::new(),
@@ -484,6 +509,7 @@ impl App {
             pending_offset_fix: None,
             ledger_sort: None,
             ledger_scroll_top: false,
+            ledger_cache: None,
             pay_contract: None,
             pay_filter: String::new(),
             pay_open: false,
@@ -575,6 +601,10 @@ impl App {
                     app.init_error = Some(format!("初始化管理密码失败：{e}"));
                     return app;
                 }
+                // R-85：日志裁剪改成了「每 200 条一次」，进程内计数从 0 开始；
+                // 旧库可能已经超过保留上限，所以启动时补裁一次。失败只影响这次回收，
+                // 不阻塞启动，也不动任何业务数据。
+                let _ = db::prune_audit_log_now(&conn);
                 app.db = Some(conn);
                 app.refresh();
             }
@@ -822,6 +852,15 @@ impl App {
         }
         // 写操作之后日志一定有新条目：置空快照让操作日志页下一帧重查
         self.log_key = None;
+        // R-85：合同集合变了，按 id 找合同的下标与台账整帧缓存都要跟着失效。
+        // 索引按「当前 summaries」重建（查询失败时宏会保留旧值，索引与它保持一致）。
+        self.summary_index = self
+            .summaries
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.contract_id.clone(), i))
+            .collect();
+        self.ledger_cache = None;
         if self.pay_contract.is_none() {
             self.pay_contract = self.summaries.first().map(|s| s.contract_id.clone());
         }
@@ -1096,30 +1135,32 @@ impl App {
     }
 
     /// 解析版面数据并打开预览。取数与打印同一入口，不存在第二套口径。
+    ///
+    /// R-85：取数改到后台线程（`BgJob::Print`）。批量打印数百张时，这一阶段要读
+    /// 「每张单据 + 合同 + 累计已付」，原来全部同步跑在 UI 线程，点一下界面就冻住。
+    /// 出纸仍在 `print_now` 里同步执行 —— 系统打印对话框需要主窗口句柄。
     fn load_print_vouchers(&mut self) {
         // R-42/R-44：任一打印提示未关闭期间忽略新的打开预览请求，避免重复弹出。
         if print_busy(&self.print_failure, &self.print_success) {
             return;
         }
-        let ids = self.print_ids.clone();
-        let out = self
-            .db
-            .as_ref()
-            .map(|conn| ctp_app::service::print_vouchers(conn, &ids));
-        match out {
-            Some(Ok(vs)) if !vs.is_empty() => {
-                self.print_vouchers = vs;
-                self.print_page = 0;
-                self.print_tex = None;
-                self.print_render_failed = false;
-                self.dialog = Dialog::PrintPreview;
-            }
-            Some(Ok(_)) => self.error("没有可打印的拨款单"),
-            Some(Err(e)) => {
-                self.show_print_failure(classify_print_failure(PrintStage::Prepare, &e))
-            }
-            None => self.error("数据库未打开"),
+        // 与旧实现保持一致：库没打开时直接提示，不能靠 `db::open` 去「顺手新建一个」。
+        if self.db.is_none() {
+            self.error("数据库未打开");
+            return;
         }
+        let ids = self.print_ids.clone();
+        let count = ids.len();
+        let db_path = self.db_path.clone();
+        self.spawn_bg(BgJob::Print { count }, move |_tx| {
+            let result =
+                (|| -> Result<Vec<ctp_app::paper::Voucher>, ctp_app::print::PrintError> {
+                    // 工作线程独立开库：连接不跨线程；db::open 已设 WAL 与忙等待。
+                    let conn = db::open(&db_path)?;
+                    ctp_app::service::print_vouchers(&conn, &ids)
+                })();
+            BgDone::Print { result }
+        });
     }
 
     /// 打印：直接弹系统「打印」对话框并出纸，不经过 Word / PDF。
@@ -1392,6 +1433,18 @@ impl App {
                     self.success(format!("已导出「{title}」{rows} 行 → {}", path.display()))
                 }
                 Err(e) => self.error(format!("导出失败：{e}")),
+            },
+            BgDone::Print { result } => match result {
+                Ok(vs) if !vs.is_empty() => {
+                    // 回到 UI 线程再切弹窗：取数期间遮罩会挡住点击，不会中途跳页
+                    self.print_vouchers = vs;
+                    self.print_page = 0;
+                    self.print_tex = None;
+                    self.print_render_failed = false;
+                    self.dialog = Dialog::PrintPreview;
+                }
+                Ok(_) => self.error("没有可打印的拨款单"),
+                Err(e) => self.show_print_failure(classify_print_failure(PrintStage::Prepare, &e)),
             },
         }
     }

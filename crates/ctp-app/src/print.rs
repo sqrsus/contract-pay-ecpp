@@ -16,9 +16,10 @@
 use crate::paper::{self, Voucher};
 use ctp_core::date::now_iso;
 use ctp_core::money::Money;
-use ctp_core::payment::PaymentStatus;
+use ctp_core::payment::{Payment, PaymentStatus};
 use ctp_store::{repo, StoreError};
 use rusqlite::Connection;
+use std::collections::HashMap;
 use std::fmt;
 
 // ---------------------------------------------------------------- 模板决策常量
@@ -328,13 +329,26 @@ fn apply_policy(
 /// * 合同名 / 合同价 / 审计价 / 付款条款 → `repo::get_contract`
 /// * 承包单位名 → `repo::summaries`（V1 视图口径）
 /// * 本次之前的累计已付 → `repo::paid_before_payment`（与 V2 窗口同序）
+///
+/// 这是**单张**入口：承包单位名自己查一次。批量打印走 `vouchers`，
+/// 那里只查一次全表再按 id 命中，避免 N 张单据 N 次全表扫描。
 pub fn resolve(conn: &Connection, payment_id: &str) -> Result<PaymentPrintData, PrintError> {
     let pm = repo::get_payment(conn, payment_id)?;
-    let contract = repo::get_contract(conn, &pm.contract_id).ok();
     let contractor_name = repo::summaries(conn)?
         .into_iter()
         .find(|s| s.contract_id == pm.contract_id)
         .map(|s| s.contractor_name);
+    resolve_payment(conn, &pm, contractor_name.as_deref())
+}
+
+/// `resolve` 的主体：单据与承包单位名由调用方给好。
+fn resolve_payment(
+    conn: &Connection,
+    pm: &Payment,
+    contractor_name: Option<&str>,
+) -> Result<PaymentPrintData, PrintError> {
+    let contract = repo::get_contract(conn, &pm.contract_id).ok();
+    let contractor_name = contractor_name.map(|s| s.to_string());
     let paid_before =
         repo::paid_before_payment(conn, &pm.contract_id, &pm.pay_date, &pm.payment_no)?;
     let after = Money::from_cent(paid_before.cent().saturating_add(pm.amount_cent.cent()));
@@ -416,13 +430,23 @@ pub fn vouchers(conn: &Connection, payment_ids: &[String]) -> Result<Vec<Voucher
     if payment_ids.is_empty() {
         return Err(PrintError::NothingSelected);
     }
+    // R-85：承包单位名原本在 `resolve` 里「每张单据查一次全表 `summaries`」，
+    // 批量打印 N 张就是 N 次全表视图 + N 次排序。这里一次取回建映射，
+    // 每张单据只按 contract_id 命中；单据本身也只取一次（原实现取了两遍）。
+    let contractor_by_contract: HashMap<String, String> = repo::summaries(conn)?
+        .into_iter()
+        .map(|s| (s.contract_id, s.contractor_name))
+        .collect();
     let mut out = Vec::with_capacity(payment_ids.len());
     for id in payment_ids {
         let pm = repo::get_payment(conn, id)?;
         if pm.status != PaymentStatus::Paid {
             return Err(PrintError::Voided(pm.payment_no));
         }
-        out.push(to_voucher(&resolve(conn, id)?));
+        let contractor = contractor_by_contract
+            .get(&pm.contract_id)
+            .map(String::as_str);
+        out.push(to_voucher(&resolve_payment(conn, &pm, contractor)?));
     }
     Ok(out)
 }
