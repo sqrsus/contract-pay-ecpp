@@ -70,6 +70,14 @@ pub fn ensure_initial(conn: &Connection) -> Result<bool, StoreError> {
 
 /// 校验密码。未初始化时按初始密码 `0001` 比对，保证首次使用不会把人挡在外面。
 pub fn verify(conn: &Connection, input: &str) -> Result<bool, StoreError> {
+    verify_with(conn, input)
+}
+
+/// `verify` 的底层实现，供「改密码事务内复核」复用（R-86 / D5）。
+///
+/// 必须保留「未初始化按 `0001` 兜底」的语义：把比较逻辑另写一份进事务，
+/// 很容易让首次改密码因为「库里没有摘要」而失败。
+pub fn verify_with(conn: &Connection, input: &str) -> Result<bool, StoreError> {
     let stored = db::get_meta(conn, PASSWORD_META_KEY)?;
     let expected = stored.unwrap_or_else(|| digest(INITIAL_PASSWORD));
     Ok(expected == digest(input))
@@ -83,13 +91,27 @@ pub fn is_initial(conn: &Connection) -> Result<bool, StoreError> {
     }
 }
 
-/// 改密码。调用方必须先 `verify` 旧密码，这里只负责写入。
+/// 改密码：**旧密码校验、写入、留痕同一个 IMMEDIATE 事务**（R-86 / D5）。
+///
+/// 此前校验（`verify`）与写入（`change`）是两次独立调用，中间存在窗口：
+/// 两个并发改密都能凭同一旧密码通过校验，先后写入后只有一个生效，
+/// 另一个却被告知「修改成功」——操作结论与库内终态不一致。
+/// 现在旧密码在写入事务内复核，失败即整体回滚，不会写进任何东西。
 ///
 /// R-31：同时写一条操作日志。日志里只记「已修改」，**不记任何密码痕迹**
 /// （明文、摘要都不写）。
 /// R-39：摘要与日志放进同一个 IMMEDIATE 事务，避免「密码改了但没留痕」。
-pub fn change(conn: &mut Connection, new_password: &str, operator: &str) -> Result<(), StoreError> {
+pub fn change(
+    conn: &mut Connection,
+    old_password: &str,
+    new_password: &str,
+    operator: &str,
+) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !verify_with(&tx, old_password)? {
+        // 事务随 drop 回滚：不写摘要、不留痕
+        return Err(StoreError::Inconsistent("旧密码不正确".into()));
+    }
     db::set_meta(&tx, PASSWORD_META_KEY, &digest(new_password), operator)?;
     db::insert_audit_log(
         &tx,
@@ -161,11 +183,45 @@ mod tests {
         assert!(is_initial(&c).unwrap());
 
         // 再调一次不应覆盖用户已改的密码
-        change(&mut c, "8866", "t").unwrap();
+        change(&mut c, "0001", "8866", "t").unwrap();
         assert!(!ensure_initial(&c).unwrap(), "已有密码时不应重写");
         assert!(verify(&c, "8866").unwrap());
         assert!(!verify(&c, "0001").unwrap());
         assert!(!is_initial(&c).unwrap());
+    }
+
+    #[test]
+    fn 旧密码不对时不写入任何东西() {
+        let mut c = conn();
+        ensure_initial(&c).unwrap();
+        let before = db::get_meta(&c, PASSWORD_META_KEY).unwrap().unwrap();
+
+        let err = change(&mut c, "错误旧密码", "8866", "t").unwrap_err();
+        assert!(err.to_string().contains("旧密码不正确"), "实际：{err}");
+
+        let after = db::get_meta(&c, PASSWORD_META_KEY).unwrap().unwrap();
+        assert_eq!(before, after, "旧密码校验失败不得改动摘要");
+        assert!(verify(&c, "0001").unwrap(), "原密码应仍然有效");
+        assert!(!verify(&c, "8866").unwrap());
+
+        // 失败也不该留下「密码已修改」的假日志
+        let n: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sys_audit_log WHERE action = 'CHANGE_PASSWORD'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0, "回滚后不应有改密留痕");
+    }
+
+    #[test]
+    fn 未初始化时也能用0001改密码() {
+        let mut c = conn();
+        // 故意不调 ensure_initial：verify 对未初始化按 0001 兜底，
+        // change 若另写一份比较逻辑，这里就会失败
+        change(&mut c, INITIAL_PASSWORD, "8866", "t").unwrap();
+        assert!(verify(&c, "8866").unwrap());
     }
 
     #[test]

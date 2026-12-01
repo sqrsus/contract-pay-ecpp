@@ -273,10 +273,17 @@ pub fn insert_contract(conn: &Connection, c: &Contract) -> Result<()> {
 }
 
 /// 全量更新（乐观锁：`version` 不匹配即报冲突）。
-pub fn update_contract(conn: &Connection, c: &Contract) -> Result<()> {
+///
+/// R-86：`UPDATE ... RETURNING version` 把新版本号带回并写回 `c.version`。
+/// 此前版本推进只发生在 SQL 侧（`version = version + 1`），内存对象要靠调用方
+/// 手工 `+= 1` 同步——全仓 7 条写路径只有 `edit_contract` 补了，其余 6 条返回的
+/// 实体带着旧版本号，调用方基于它再保存一次必然误报「已被并发修改」。
+/// 现在「库内版本」与「返回实体版本」由同一处保证，调用方不必再关心这件事。
+pub fn update_contract(conn: &Connection, c: &mut Contract) -> Result<()> {
     c.validate()?;
-    let n = conn.execute(
-        "UPDATE ct_contract SET \
+    let new_version: i64 = conn
+        .query_row(
+            "UPDATE ct_contract SET \
             project_id=?3, contract_no=?4, contract_name=?5, contract_type=?6, \
             contract_category_code=?7, category_id=?8, party_a=?9, contractor_id=?10, \
             building_id=?11, sort_no=?12, sign_date=?13, original_amount_cent=?14, \
@@ -287,7 +294,7 @@ pub fn update_contract(conn: &Connection, c: &Contract) -> Result<()> {
             bid_method=?33, open_bid_date=?34, project_leader=?35, contact_info=?36, bid_agent_id=?37, \
             delivery_date=?38, \
             version = version + 1 \
-         WHERE id=?1 AND version=?2",
+         WHERE id=?1 AND version=?2 RETURNING version",
         rusqlite::params![
             c.id,
             c.version,
@@ -328,13 +335,17 @@ pub fn update_contract(conn: &Connection, c: &Contract) -> Result<()> {
             c.bid_agent_id,
             c.delivery_date
         ],
-    )?;
-    if n == 0 {
-        return Err(StoreError::Inconsistent(format!(
-            "合同 {} 更新失败：记录不存在或已被并发修改（期望版本 {}）",
-            c.id, c.version
-        )));
-    }
+            |r| r.get(0),
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => StoreError::Inconsistent(format!(
+                "合同 {} 更新失败：记录不存在或已被并发修改（期望版本 {}）",
+                c.id, c.version
+            )),
+            other => StoreError::Sql(other),
+        })?;
+    // 唯一让内存快照追上库内版本的地方
+    c.version = new_version;
     Ok(())
 }
 
@@ -353,6 +364,72 @@ pub fn find_contract_by_no(conn: &Connection, no: &str) -> Result<Option<Contrac
         "SELECT {CONTRACT_COLS} FROM ct_contract WHERE contract_no = ?1 AND is_deleted = 0"
     );
     Ok(conn.query_row(&sql, [no], map_contract).optional()?)
+}
+
+/// 按「合同名称 + 承包单位」查找**仍然有效**（未删除、未作废）的合同。
+///
+/// R-86（D3）：查重口径必须与台账口径分开。台账视图 `v_contract_summary`
+/// 只过滤 `is_deleted`、要显示作废合同；而作废合同不应继续占用查重位，
+/// 否则作废后重签同一份会被判「重复导入」，用户只能靠改名绕过，
+/// 反而制造出名称变体，比直接重复更难对账。
+///
+/// 返回 `(合同编号, 状态)`，供提示文案定位到具体那一份。
+pub fn find_active_contract_by_name(
+    conn: &Connection,
+    contract_name: &str,
+    contractor_id: &str,
+) -> Result<Option<(String, ContractStatus)>> {
+    use rusqlite::OptionalExtension;
+    let name = contract_name.trim();
+    if name.is_empty() || contractor_id.trim().is_empty() {
+        return Ok(None);
+    }
+    let hit = conn
+        .query_row(
+            "SELECT contract_no, status FROM ct_contract \
+             WHERE is_deleted = 0 AND status <> ?3 \
+               AND contract_name = ?1 AND contractor_id = ?2 \
+             ORDER BY contract_no LIMIT 1",
+            rusqlite::params![name, contractor_id, ContractStatus::Void.code()],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    ContractStatus::from_code(&r.get::<_, String>(1)?)
+                        .unwrap_or(ContractStatus::Draft),
+                ))
+            },
+        )
+        .optional()?;
+    Ok(hit)
+}
+
+/// 按项目编码精确查找（未删除的），用于项目取号的撞号跳过。
+pub fn find_project_by_code(conn: &Connection, code: &str) -> Result<Option<Project>> {
+    use rusqlite::OptionalExtension;
+    let c = code.trim();
+    if c.is_empty() {
+        return Ok(None);
+    }
+    let sql = "SELECT id, project_code, project_name, remark, is_deleted, version, \
+        created_at, created_by, updated_at, updated_by \
+        FROM prj_project WHERE is_deleted = 0 AND project_code = ?1 LIMIT 1";
+    let p = conn
+        .query_row(sql, [c], |row| {
+            Ok(Project {
+                id: row.get(0)?,
+                project_code: row.get(1)?,
+                project_name: row.get(2)?,
+                remark: row.get(3)?,
+                is_deleted: row.get::<_, i64>(4)? != 0,
+                version: row.get(5)?,
+                created_at: row.get(6)?,
+                created_by: row.get(7)?,
+                updated_at: row.get(8)?,
+                updated_by: row.get(9)?,
+            })
+        })
+        .optional()?;
+    Ok(p)
 }
 
 pub fn list_contracts(conn: &Connection) -> Result<Vec<Contract>> {
@@ -501,16 +578,20 @@ pub fn insert_payment(conn: &Connection, p: &Payment) -> Result<()> {
     Ok(())
 }
 
-pub fn update_payment(conn: &Connection, p: &Payment) -> Result<()> {
+/// 全量更新（乐观锁：`version` 不匹配即报冲突）。
+///
+/// R-86：与 `update_contract` 同口径，`RETURNING version` 回写 `p.version`。
+pub fn update_payment(conn: &Connection, p: &mut Payment) -> Result<()> {
     // 与 insert_payment 同口径：作废 / 编辑等任何回写路径都先过实体校验，
     // 否则金额被改成 0、日期非法、项目 id 清空也能写进库。
     p.validate()?;
-    let n = conn.execute(
-        "UPDATE pay_payment SET title=?3, sort_no=?4, period_no=?5, contract_id=?6, project_id=?7, \
+    let new_version: i64 = conn
+        .query_row(
+            "UPDATE pay_payment SET title=?3, sort_no=?4, period_no=?5, contract_id=?6, project_id=?7, \
             pay_date=?8, amount_cent=?9, reason=?10, pay_method=?11, bank_serial_no=?12, \
             pay_account=?13, receive_account=?14, status=?15, operator_id=?16, \
             remark=?17, is_deleted=?18, updated_at=?19, updated_by=?20, version = version + 1 \
-         WHERE id=?1 AND version=?2",
+         WHERE id=?1 AND version=?2 RETURNING version",
         rusqlite::params![
             p.id,
             p.version,
@@ -533,13 +614,16 @@ pub fn update_payment(conn: &Connection, p: &Payment) -> Result<()> {
             p.updated_at,
             p.updated_by
         ],
-    )?;
-    if n == 0 {
-        return Err(StoreError::Inconsistent(format!(
-            "拨款单 {} 更新失败：记录不存在或已被并发修改",
-            p.id
-        )));
-    }
+            |r| r.get(0),
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => StoreError::Inconsistent(format!(
+                "拨款单 {} 更新失败：记录不存在或已被并发修改",
+                p.id
+            )),
+            other => StoreError::Sql(other),
+        })?;
+    p.version = new_version;
     Ok(())
 }
 

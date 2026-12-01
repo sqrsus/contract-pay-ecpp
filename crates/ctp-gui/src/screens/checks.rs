@@ -181,7 +181,9 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
         let old = app.pw_old.clone();
         let new = app.pw_new.clone();
         let new2 = app.pw_new2.clone();
-        // 先验旧密码：输错旧密码不该先被新密码的格式问题挡回来
+        // 先验旧密码：输错旧密码不该先被新密码的格式问题挡回来。
+        // R-86：这里只是一次「快速提示」；权威校验在 change 的事务内再做一遍，
+        // 避免两次调用之间被并发改密钻空子。
         let old_ok = app.read(|c| auth::verify(c, &old)).unwrap_or(false);
         if !old_ok {
             app.error("旧密码不正确");
@@ -190,7 +192,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
         } else if new != new2 {
             app.error("两次输入的新密码不一致");
         } else {
-            match app.exec(|c| auth::change(c, &new, ctp_app::auth::Role::Admin.label())) {
+            match app.exec(|c| auth::change(c, &old, &new, ctp_app::auth::Role::Admin.label())) {
                 Ok(()) => {
                     app.pw_old.clear();
                     app.pw_new.clear();

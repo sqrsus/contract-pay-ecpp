@@ -468,7 +468,7 @@ fn 草稿合同不可拨款() {
     // 退回草稿：直接改状态（本期无「撤回」动作）
     let mut c = repo::get_contract(&conn, &cid).unwrap();
     c.status = ContractStatus::Draft;
-    repo::update_contract(&conn, &c).unwrap();
+    repo::update_contract(&conn, &mut c).unwrap();
 
     let err = pay(&mut conn, &cid, 100).unwrap_err();
     assert!(matches!(
@@ -2168,7 +2168,7 @@ fn r69_拨款单回写也过实体校验() {
     let mut bad = p.clone();
     bad.amount_cent = Money::ZERO;
     assert!(
-        repo::update_payment(&conn, &bad).is_err(),
+        repo::update_payment(&conn, &mut bad).is_err(),
         "金额为 0 的拨款单不能回写"
     );
     let still = repo::get_payment(&conn, &p.id).unwrap();

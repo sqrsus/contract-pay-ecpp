@@ -337,10 +337,33 @@ fn create_project(conn: &Connection, name: &str, operator: &str) -> Result<Strin
     }
     let now = now_iso();
     let year = year_of(&now);
-    let seq = db::next_sequence(conn, &format!("project_code:{year}"))?;
+    // R-86（D4）：取号撞号时跳过重取，与合同号 / 拨款单号同一模式。
+    // `sys_sequence` 只是「下一个可用号」的提示，库内没有任何校准机制
+    // （`db.rs` 明确写着「无序号校准」），外部改库、只搬业务表、手工补录都会
+    // 让它落后于实际最大编码。项目编码目前**没有唯一索引**，重码不会被数据库挡住，
+    // 只会让按编码解析的路径（`find_project_by_text` 取 LIMIT 1）静默错挂，
+    // 所以这一层必须自己兜住。
+    // 唯一索引（`ux_project_code`）仍待存量重码检测通过后再单独放行：
+    // `init_schema` 每次开库都执行且失败即不启动，贸然加索引等于让老库打不开。
+    let project_code = {
+        let mut got = None;
+        for _ in 0..5 {
+            let s = db::next_sequence(conn, &format!("project_code:{year}"))?;
+            let code = format!("PRJ-{year}-{s:03}");
+            if repo::find_project_by_code(conn, &code)?.is_none() {
+                got = Some(code);
+                break;
+            }
+        }
+        got.ok_or_else(|| {
+            StoreError::Inconsistent(format!(
+                "项目编码连续 5 次撞号（{year} 年度），请检查 prj_project 与 sys_sequence 是否一致"
+            ))
+        })?
+    };
     let p = Project {
         id: ids::new_id("PRJ"),
-        project_code: format!("PRJ-{year}-{seq:03}"),
+        project_code,
         project_name: name.to_string(),
         remark: Some("按合同表单录入的项目名称自动建档".into()),
         is_deleted: false,
@@ -425,6 +448,15 @@ fn require_ref(conn: &Connection, table: &str, id: &str, label: &str) -> Result<
     Ok(())
 }
 
+/// 新建合同时的重复判定口径（R-86）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DupPolicy {
+    /// 不判重：手工录入由操作人确认过，允许同名同单位（补充协议、同单位分期合同）
+    Allow,
+    /// 名称 + 承包单位已存在（且未作废）即拒绝：批量导入的机器兜底
+    Reject,
+}
+
 /// 「新建合同 + 若干附件 + 可选立即生效」在**同一个 IMMEDIATE 事务**里完成。
 ///
 /// R-70（P1）：此前 GUI 在一个写门面闭包里依次调用三个各自开事务并提交的服务，
@@ -446,7 +478,7 @@ pub fn create_contract_bundle(
         return Err(DomainError::MissingField("合同类别").into());
     }
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let c = create_contract_in_tx(&tx, input, operator)?;
+    let mut c = create_contract_in_tx(&tx, input, DupPolicy::Allow, operator)?;
     for a in attachments {
         // 与单条上传同一套文件名净化口径（R-69），避免路径 / 保留字符落库
         let safe_name = sanitize_file_name(&a.file_name);
@@ -460,16 +492,43 @@ pub fn create_contract_bundle(
             operator,
         )?;
     }
+    // R-86：生效会再推进一次版本，必须返回事务内的最新快照，
+    // 否则调用方拿到「已生效但仍是草稿、版本落后一格」的对象。
     if activate {
-        activate_in_tx(&tx, &c.id, operator)?;
+        c = activate_in_tx(&tx, &c.id, operator)?;
     }
     tx.commit()?;
     Ok(c)
 }
 
+/// 单建合同（手工录入）。与组合写入共用事务内主体，**不做同名查重**。
 pub fn create_contract(
     conn: &mut Connection,
     input: NewContract,
+    operator: &str,
+) -> Result<Contract> {
+    create_contract_with_policy(conn, input, DupPolicy::Allow, operator)
+}
+
+/// 批量导入专用：名称 + 承包单位已存在（且未作废）即拒绝，查重与写入同一事务。
+///
+/// R-86（D2）：此前导入靠「读一次 summaries 建内存快照 + 批内集合」判重，
+/// 查重在事务之外，两个进程同时导入同一张表会各自通过、各插一份。
+/// 现在判重落在 `create_contract_in_tx` 内部，与 INSERT 共享同一个 IMMEDIATE
+/// 事务——SQLite 的写锁把两个事务串行化，第二个事务一定能看到第一个的提交，
+/// 因此跨进程也不会产生重复档案，无需额外的库级唯一索引。
+pub fn create_contract_checked(
+    conn: &mut Connection,
+    input: NewContract,
+    operator: &str,
+) -> Result<Contract> {
+    create_contract_with_policy(conn, input, DupPolicy::Reject, operator)
+}
+
+fn create_contract_with_policy(
+    conn: &mut Connection,
+    input: NewContract,
+    policy: DupPolicy,
     operator: &str,
 ) -> Result<Contract> {
     validate_iso_date(&input.sign_date)?;
@@ -481,13 +540,18 @@ pub fn create_contract(
     }
 
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let c = create_contract_in_tx(&tx, input, operator)?;
+    let c = create_contract_in_tx(&tx, input, policy, operator)?;
     tx.commit()?;
     Ok(c)
 }
 
 /// 事务内的合同建档主体；单建与「合同 + 附件 + 生效」组合共用同一段实现。
-fn create_contract_in_tx(tx: &Connection, input: NewContract, operator: &str) -> Result<Contract> {
+fn create_contract_in_tx(
+    tx: &Connection,
+    input: NewContract,
+    policy: DupPolicy,
+    operator: &str,
+) -> Result<Contract> {
     let now = now_iso();
 
     // 三个输入框的文本 → 具体档案；找不到就自动建档（甲方记为业主角色）
@@ -504,6 +568,23 @@ fn create_contract_in_tx(tx: &Connection, input: NewContract, operator: &str) ->
         input.contract_type,
         operator,
     )?;
+
+    // R-86（D2 / D3）：导入链路的重复判定必须在**同一事务内**完成，且排除作废合同。
+    // 判重与 INSERT 共享同一个 IMMEDIATE 事务，SQLite 写锁把并发导入串行化，
+    // 第二个事务一定能看到第一个的提交，所以不再需要库级唯一索引兜底。
+    // 作废合同保留在台账里是业务需要，但它不再占用「名称 + 承包单位」这个查重位。
+    if policy == DupPolicy::Reject {
+        if let Some((existing_no, status)) =
+            repo::find_active_contract_by_name(tx, &input.contract_name, &contractor_id)?
+        {
+            return Err(StoreError::Inconsistent(format!(
+                "「{}」与同一承包单位的合同已存在（{existing_no}，当前状态：{}），\
+                 疑似重复导入；请改名或跳过该行",
+                input.contract_name.trim(),
+                status.label()
+            )));
+        }
+    }
     let party_a = resolve_owner(tx, &input.party_a, operator)?;
 
     // 招标代理：与承包单位同路径，但以 AGENT 角色建档，避免混入承包单位联想列表
@@ -533,8 +614,9 @@ fn create_contract_in_tx(tx: &Connection, input: NewContract, operator: &str) ->
     // R-68（C7）：取号撞号时跳过重取，而不是报错回滚。
     // 取号在事务内自增，事务因别的原因回滚后序号不前进；若库里已有同号合同
     // （备份恢复、历史手工补录），直接报错会让「下一个号」永远发不出去。
-    // 启动时的 `calibrate_sequences` 已按库内最大编号校准过序号表，
-    // 这里再兜一层：连续撞号 5 次仍失败才认定为数据异常。
+    // 注意：本项目**没有**序号校准机制（`db.rs` 明确写着「无序号校准」，
+    // 启动时不做 `calibrate_sequences`），序号落后是必然会发生的情形，
+    // 所以撞号重取是主要防线而非兜底；连续撞号 5 次才认定为数据异常。
     let (seq, contract_no) = {
         let mut got = None;
         for _ in 0..5 {
@@ -895,11 +977,9 @@ pub fn update_contract_master(
     c.updated_at = now_iso();
     c.updated_by = Some(operator.to_string());
 
-    // 乐观锁在这里生效：version 不匹配会返回「已被并发修改」，不会静默覆盖
-    repo::update_contract(&tx, &c)?;
-    // 库里是 `version = version + 1`，内存里的快照要跟上，
-    // 否则返回值带着旧版本号，调用方再保存一次就会误报冲突。
-    c.version += 1;
+    // 乐观锁在这里生效：version 不匹配会返回「已被并发修改」，不会静默覆盖。
+    // R-86：新版本号由仓储层写回 `c.version`，这里不再手工 `+= 1`。
+    repo::update_contract(&tx, &mut c)?;
 
     let detail = format!(
         "{}｜{}{}",
@@ -980,7 +1060,7 @@ fn activate_in_tx(tx: &Connection, contract_id: &str, operator: &str) -> Result<
     c.transit(ContractStatus::Active)?;
     c.updated_at = now_iso();
     c.updated_by = Some(operator.to_string());
-    repo::update_contract(tx, &c)?;
+    repo::update_contract(tx, &mut c)?;
     db::insert_audit_log(
         tx,
         "ct_contract",
@@ -1202,7 +1282,7 @@ pub fn void_contract(conn: &mut Connection, contract_id: &str, operator: &str) -
     c.transit(ContractStatus::Void)?;
     c.updated_at = now_iso();
     c.updated_by = Some(operator.to_string());
-    repo::update_contract(&tx, &c)?;
+    repo::update_contract(&tx, &mut c)?;
     db::insert_audit_log(
         &tx,
         "ct_contract",
@@ -1256,7 +1336,7 @@ pub fn edit_contract_amount(
     c.original_amount_cent = new_amount;
     c.updated_at = at.clone();
     c.updated_by = Some(operator.to_string());
-    repo::update_contract(&tx, &c)?;
+    repo::update_contract(&tx, &mut c)?;
 
     // C8：变更历史进独立历史表（带合同 id、不限全局条数），
     // 取代 sys_meta 里跨合同共享 50 条上限的 JSON 数组
@@ -1368,7 +1448,7 @@ pub fn register_audit_price(
     c.audit_report_no = new_report;
     c.updated_at = now_iso();
     c.updated_by = Some(operator.to_string());
-    repo::update_contract(&tx, &c)?;
+    repo::update_contract(&tx, &mut c)?;
 
     repo::insert_change_history(
         &tx,
@@ -1458,7 +1538,7 @@ pub fn set_delivery_date(
     c.delivery_date = Some(d.to_string());
     c.updated_at = now_iso();
     c.updated_by = Some(operator.to_string());
-    repo::update_contract(&tx, &c)?;
+    repo::update_contract(&tx, &mut c)?;
     let detail = format!(
         "交工日期 {}（原 {}）",
         d,
@@ -1580,7 +1660,7 @@ pub fn register_payment(
         c.transit(ContractStatus::Performing)?;
         c.updated_at = p.created_at.clone();
         c.updated_by = Some(operator.to_string());
-        repo::update_contract(&tx, &c)?;
+        repo::update_contract(&tx, &mut c)?;
         // R-70：首笔拨款触发的状态迁移也单独留痕，与作废回退对称。
         db::insert_audit_log(
             &tx,
@@ -1634,7 +1714,7 @@ pub fn void_payment(
     p.void()?;
     p.updated_at = now_iso();
     p.updated_by = Some(operator.to_string());
-    repo::update_payment(&tx, &p)?;
+    repo::update_payment(&tx, &mut p)?;
     db::insert_audit_log(
         &tx,
         "pay_payment",
@@ -1650,7 +1730,7 @@ pub fn void_payment(
         c.revert_performing_to_active()?;
         c.updated_at = p.updated_at.clone();
         c.updated_by = Some(operator.to_string());
-        repo::update_contract(&tx, &c)?;
+        repo::update_contract(&tx, &mut c)?;
         db::insert_audit_log(
             &tx,
             "ct_contract",

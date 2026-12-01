@@ -26,10 +26,9 @@ use ctp_core::date::is_iso_date;
 use ctp_core::dict;
 use ctp_core::ids;
 use ctp_core::money::Money;
-use ctp_store::{db, repo, Result, StoreError};
+use ctp_store::{db, Result, StoreError};
 use rusqlite::Connection;
 use rust_xlsxwriter::{Color, DataValidation, Format, FormatAlign, FormatBorder, Workbook};
-use std::collections::HashMap;
 use std::path::Path;
 
 /// 模板主工作表名。
@@ -455,17 +454,6 @@ fn cell_bid_method(
 
 // ---------------------------------------------------------------- 导入
 
-/// 查重键：与 `ensure_contractor` 同一套「编码 名称」规则，写成 `ORG-1 某单位`
-/// 与 `某单位` 视为同一家，不会因为多打一个编码就重复建档。
-fn dup_key(name: &str, unit: &str) -> (String, String) {
-    let unit = unit.trim();
-    let unit = match service::split_code_name(unit) {
-        Some((head, tail)) if service::looks_like_code(head) => tail,
-        _ => unit,
-    };
-    (name.trim().to_string(), unit.to_string())
-}
-
 /// 读取并导入。整份先过校验标记，再逐行写入。
 ///
 /// 返回 `Err` 表示整份文件不可用；行级问题放在 `ImportReport::failures` 里，不影响其他行。
@@ -536,13 +524,11 @@ where
         )));
     }
 
-    // 3) 现有「名称 + 承包单位」索引：重复导入同一张表不会翻倍
-    let mut existing: HashMap<(String, String), usize> = HashMap::new();
-    for s in repo::summaries(conn)? {
-        *existing
-            .entry((s.contract_name.clone(), s.contractor_name.clone()))
-            .or_insert(0) += 1;
-    }
+    // 3) 重复判定改由写入事务内部完成（R-86 / D2）：
+    //    此前在这里读一次 `repo::summaries` 建内存快照，与后面的 INSERT 不在同一事务，
+    //    两个进程同时导入同一张表会各自通过、各插一份；且快照口径复用了台账视图，
+    //    把作废合同也算作占位（D3）。现在由 `create_contract_checked` 在
+    //    IMMEDIATE 事务内按「名称 + 承包单位」判重，并排除作废合同。
 
     // 批次号在写任何业务数据之前生成；sys_audit_log 只插不改，
     // 用 START / DONE 两条事件描述一次导入，失败时界面可据此补记。
@@ -637,19 +623,14 @@ where
             let bid_method = cell_bid_method(row, C_BID_METHOD)?;
             let retention_bp = cell_retention_bp(row, C_RETENTION)?;
 
-            let key = dup_key(&name, &contractor);
-            if existing.get(&key).is_some_and(|n| *n > 0) {
-                return Err(format!(
-                    "「{name}」与同一承包单位的合同已存在，疑似重复导入；请改名或跳过该行"
-                ));
-            }
-
             let leader = non_empty(cell(row, C_LEADER));
             let contact = non_empty(cell(row, C_CONTACT));
             let agent = non_empty(cell(row, C_AGENT));
             let remark = non_empty(cell(row, C_REMARK));
 
-            service::create_contract(
+            // R-86：导入一律走带事务内查重的入口；批内重复由「上一行已提交」
+            // 自然被同一 SQL 查出，不再维护批内集合。
+            service::create_contract_checked(
                 conn,
                 NewContract {
                     project_id: String::new(),
@@ -682,8 +663,6 @@ where
                 operator,
             )
             .map_err(|e| e.to_string())?;
-            // 记进索引：同一张表里出现两行同名同单位，第二行也要算重复
-            *existing.entry(key).or_insert(0) += 1;
             Ok(())
         })();
 
@@ -727,7 +706,7 @@ fn non_empty(s: String) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ctp_store::{db, seed};
+    use ctp_store::{db, repo, seed};
 
     /// R-68（C4）：三种单元格格式都受单笔上限约束，尤其是整数格——
     /// 之前只判 i64 溢出，`1e13 元` 能原样入库把台账合计钳成边界值。
