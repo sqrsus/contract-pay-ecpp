@@ -1715,6 +1715,69 @@ fn 替换附件后库文件回落且只留一条() {
     }
 }
 
+/// 重构门禁：删除附件后必须物理回收空间（R-67 `VACUUM`），且不留业务行。
+///
+/// 与上面的「替换压缩」互为对偶：删除路径单独走 `delete_attachment`，
+/// 若漏掉 `db::compact`，文件高水位不回落，用户看到的是「删了也不省空间」。
+#[test]
+fn 删除附件后库文件回落且不留业务行() {
+    let dir = std::env::temp_dir().join(format!("ctp-del-att-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("t.db");
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+    let mut conn = db::open(path.to_str().unwrap()).unwrap();
+    let size_of = |p: &std::path::Path| -> u64 {
+        ["", "-wal"]
+            .iter()
+            .filter_map(|s| std::fs::metadata(format!("{}{s}", p.display())).ok())
+            .map(|m| m.len())
+            .sum()
+    };
+    let cid = seed_fixture(
+        &mut conn,
+        1000,
+        ctp_core::contract::ContractType::Service,
+        Some("2020-01-01"),
+    );
+
+    let big = vec![b'B'; 3 * 1024 * 1024];
+    let a = service::save_attachment(
+        &mut conn,
+        &cid,
+        AttachmentKind::AuditReport,
+        "审计报告.pdf",
+        Some("application/pdf"),
+        &big,
+        "t",
+    )
+    .unwrap();
+    let before = size_of(&path);
+    assert!(before > 2 * 1024 * 1024, "前置：写入 3 MB 附件后占用应够大");
+    // seed_fixture 自带一份「合同正本」，因此这里只能断言被删的那一条消失，
+    // 不能断言整个附件列表为空。
+    let before_rows = service::list_attachments(&conn, &cid).unwrap().len();
+
+    service::delete_attachment(&mut conn, &a.id, "t").unwrap();
+    let after = size_of(&path);
+    assert!(
+        after * 2 < before,
+        "删除后库文件应回落，实际 {before} → {after}"
+    );
+    let left = service::list_attachments(&conn, &cid).unwrap();
+    assert_eq!(left.len(), before_rows - 1, "删除后应恰好少一条附件行");
+    assert!(
+        left.iter().all(|x| x.id != a.id),
+        "删除后不应残留被删的业务行"
+    );
+
+    drop(conn);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
 // ==================== R-68 数据安全回归 ====================
 // 每条对应风险清单里的一个修复点：先构造「修复前会写坏数据」的场景，
 // 再断言被挡下 / 落库正确。

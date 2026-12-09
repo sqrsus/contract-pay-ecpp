@@ -11,7 +11,7 @@ members = [
 # 项目版本唯一真源：四个 crate 均用 version.workspace = true 继承。
 # 界面状态栏 / 登录页 / Excel 导出页脚均由 env!("CARGO_PKG_VERSION") 自动读取，
 # 不要在代码或文档里硬编码版本串，升级只改这一行。
-version = "0.7.1"
+version = "0.8.0"
 edition = "2021"
 
 [workspace.dependencies]
@@ -21,3 +21,12 @@ ctp-app = { path = "crates/ctp-app" }
 thiserror = "1"
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
+
+# 发布配置：收敛体积，不改变任何业务行为。
+# panic = "abort" 安全性：GUI 崩溃日志用 std::panic::set_hook 写 data/panic.log，
+# hook 在 abort 下仍执行、不依赖栈展开；代码库无 catch_unwind。
+[profile.release]
+codegen-units = 1
+lto = "thin"
+panic = "abort"
+strip = "symbols"

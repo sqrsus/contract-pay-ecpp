@@ -3,10 +3,14 @@
 依据《工程合同台账与拨款管理平台_软件开发文档_v1.6》与其评审意见
 （`工程合同台账与拨款管理平台_软件开发文档_v1.6_评审意见.md`）落地的 Rust 实现。
 
-**程序版本：0.7.1**（对外简称 **0.7.1**；Cargo 要求 `MAJOR.MINOR.PATCH` 三段式，两段 `0.5` 不是合法版本号）。
+**程序版本：0.8.0**（对外简称 **0.8.0**；Cargo 要求 `MAJOR.MINOR.PATCH` 三段式，两段 `0.5` 不是合法版本号）。
 唯一版本源为根 `Cargo.toml` 的 `workspace.package.version`，四个 crate 均 `version.workspace = true` 继承，
-**界面底部状态栏、登录页底部、Excel 导出页脚**三处均由 `env!("CARGO_PKG_VERSION")` 自动取值（零硬编码），显示 `0.7.1`；
+**界面底部状态栏、登录页底部、Excel 导出页脚**三处均由 `env!("CARGO_PKG_VERSION")` 自动取值（零硬编码），显示 `0.8.0`；
 界面上的「结构版本」是另一套标签（`1.6.0-rv28`），未改表结构故保持不变。
+0.8.0 为结构重构（R-87）：仓储层按聚合拆为 `repository/` 子模块，弹窗拆为 `dialogs/outcome.rs` 与 `dialogs/forms.rs`，
+导航/状态栏工具拆为 `navigation.rs`，报表取数拆为 `service/reporting.rs`；四 crate 分层与所有对外路径保持不变。
+Release profile 启用 `strip = "symbols"` + `lto = "thin"` + `panic = "abort"`，同目标体积由 25,059,472 降至 15,605,672 字节（-37.7%）。
+业务口径、SQLite 表结构与数据库兼容性基线均未改变。
 0.7.1 为数据准确性修复（R-86）：写 API 的「返回实体 == 库内终态」收敛到仓储层
 （`update_contract` / `update_payment` 改 `UPDATE … RETURNING version` 并把新版本号写回实体，
 组合建档取 `activate_in_tx` 的返回值），7 条写路径不再返回旧状态 / 旧版本；

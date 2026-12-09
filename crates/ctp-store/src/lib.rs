@@ -10,6 +10,8 @@ pub mod audit;
 pub mod db;
 pub mod error;
 pub mod repo;
+/// 仓储实现按聚合拆分到 `repository/`；`repo` 仅作重导出门面，保持既有 `repo::xxx` 路径。
+pub mod repository;
 pub mod schema;
 pub mod seed;
 
