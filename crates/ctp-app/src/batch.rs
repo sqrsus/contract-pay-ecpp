@@ -258,11 +258,49 @@ impl ImportReport {
     }
 }
 
+/// 一次导入的批次上下文（R-88）：批次号在写任何业务数据前生成，
+/// 供起止事件与逐行事件共用，保证同一个批次号能串起全部事件。
+pub(crate) struct ImportBatchCtx<'a> {
+    pub batch_no: &'a str,
+    pub file_label: &'a str,
+    pub operator: &'a str,
+}
+
+/// 逐行导入审计（R-88）：每个处理过的 Excel 行都留一条 `IMPORT_ROW` 事件，
+/// detail 含批次号、可见行号、行指纹与处理结果。导入中断后按批次号即可
+/// 精确回放「哪些行成功、哪些失败、哪些重复 / 跳过」，不必猜已提交范围。
+///
+/// 时序由调用方保证：**成功行必须在业务提交之后才写**，否则会虚报已提交；
+/// 失败 / 重复 / 跳过行在确定结果后立即写。本函数不参与业务事务，
+/// 写日志失败不应回滚已经提交的业务行，调用方累计后统一告警。
+pub(crate) fn log_import_row(
+    conn: &Connection,
+    ctx: &ImportBatchCtx<'_>,
+    line: usize,
+    fingerprint: &str,
+    outcome: &str,
+    reason: &str,
+) -> Result<()> {
+    db::insert_audit_log(
+        conn,
+        "import",
+        ctx.batch_no,
+        Some(ctx.file_label),
+        "IMPORT_ROW",
+        Some(&format!(
+            "批次 {}｜行 {line}｜{outcome}｜指纹 {fingerprint}｜{reason}",
+            ctx.batch_no
+        )),
+        ctx.operator,
+    )
+}
+
 /// 行级幂等指纹：Excel 绝对行号 + 该行所有单元格的**原始**文本。
 ///
 /// 只取 row 里的值、不取展开后的业务值（例如留空日期在写入时才补今天），
 /// 这样同一张表隔天重传仍算出同一个键；改了任一格才算新数据。
-fn row_fingerprint(row: &[calamine::Data], line: usize) -> String {
+/// 批量合同导入复用本函数做审计指纹（不写入业务表），保证两种导入口径一致。
+pub(crate) fn row_fingerprint(row: &[calamine::Data], line: usize) -> String {
     let mut buf = format!("line={line}\u{1f}");
     for (i, d) in row.iter().enumerate() {
         buf.push_str(&format!("{i}={}", cell_text(d)));
@@ -441,6 +479,11 @@ where
         batch_no: batch_no.clone(),
         ..Default::default()
     };
+    let ctx = ImportBatchCtx {
+        batch_no: &batch_no,
+        file_label: &file_label,
+        operator,
+    };
     if let Err(e) = db::insert_audit_log(
         conn,
         "import",
@@ -467,6 +510,9 @@ where
         .saturating_sub(FIRST_DATA_ROW.saturating_sub(start_row))
         .max(1);
     let mut seen = 0usize;
+    // R-88：逐行日志写失败只累计，不回滚已提交的业务行；循环末尾统一告警一次，
+    // 避免 5000 行各拼一段导致 warning 字符串爆炸。
+    let mut row_log_fail = 0usize;
     for (i, row) in range.rows().enumerate() {
         let abs = start_row + i;
         if abs < FIRST_DATA_ROW {
@@ -475,23 +521,32 @@ where
         seen += 1;
         progress(seen.min(total_rows), total_rows);
         let line = abs + 1; // Excel 可见行号（从 1 起）
-                            // 未填或填 0「本次金额」= 本行不导入、不算失败。模板会把全部合同预填一遍，
-                            // 用户只填其中几行是正常用法。
+        let fingerprint = row_fingerprint(row, line);
+        // 未填或填 0「本次金额」= 本行不导入、不算失败。模板会把全部合同预填一遍，
+        // 用户只填其中几行是正常用法。
         if cell_amount_skipped(row, 5) {
             report.skipped += 1;
+            if log_import_row(conn, &ctx, line, &fingerprint, "跳过", "本次金额为空").is_err()
+            {
+                row_log_fail += 1;
+            }
             continue;
         }
         let name = cell(row, 0);
         if name.is_empty() {
+            let msg = "合同名称为空，无法确定写到哪份合同";
             report.failures.push(ImportFailure {
                 line,
-                message: "合同名称为空，无法确定写到哪份合同".into(),
+                message: msg.into(),
             });
+            if log_import_row(conn, &ctx, line, &fingerprint, "失败", msg).is_err() {
+                row_log_fail += 1;
+            }
             continue;
         }
 
         // 同一行内容已入账则跳过，不重复拨款；改过任一格才算新数据。
-        let import_key = row_fingerprint(row, line);
+        let import_key = fingerprint.clone();
         // R-70：查重失败必须显式报错，不能吞成「未入账」继续导入。
         let taken: i64 = conn.query_row(
             "SELECT COUNT(*) FROM pay_payment WHERE import_key = ?1",
@@ -500,6 +555,10 @@ where
         )?;
         if taken > 0 {
             report.duplicates += 1;
+            if log_import_row(conn, &ctx, line, &fingerprint, "重复", "指纹已入账，跳过").is_err()
+            {
+                row_log_fail += 1;
+            }
             continue;
         }
 
@@ -541,9 +600,29 @@ where
         })();
 
         match outcome {
-            Ok(()) => report.imported += 1,
-            Err(message) => report.failures.push(ImportFailure { line, message }),
+            Ok(()) => {
+                // R-88：业务已提交，此时才算成功；日志写失败不回滚业务行
+                report.imported += 1;
+                if log_import_row(conn, &ctx, line, &fingerprint, "成功", "已入账").is_err() {
+                    row_log_fail += 1;
+                }
+            }
+            Err(message) => {
+                report.failures.push(ImportFailure {
+                    line,
+                    message: message.clone(),
+                });
+                if log_import_row(conn, &ctx, line, &fingerprint, "失败", &message).is_err() {
+                    row_log_fail += 1;
+                }
+            }
         }
+    }
+
+    if row_log_fail > 0 {
+        report.warn(format!(
+            "有 {row_log_fail} 行的逐行审计日志写入失败；本行业务已按结果处理，请按批次号 {batch_no} 核对"
+        ));
     }
 
     // 批次结束事件：成功 / 跳过 / 重复 / 失败统计与文件名、批次号一起留痕。
@@ -917,6 +996,71 @@ mod tests {
             )
             .unwrap();
         assert_eq!(hit, 1, "批次号应能定位到该次导入的结果日志");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// R-88：每个处理的行都留 IMPORT_ROW 日志，含批次号 / 行号 / 指纹 / 结果；
+    /// 成功行必须在业务提交后才写，失败行单独标记，供中断后精确回放。
+    #[test]
+    fn 逐行审计日志含批次号行号指纹与结果() {
+        let mut conn = conn_with_fixture();
+        let rows = fixture_rows(&conn);
+        let good = rows[0].contract_name.clone();
+        let path = temp_path("rowlogs");
+        {
+            let mut wb = Workbook::new();
+            let ws = wb.add_worksheet();
+            ws.set_name(TEMPLATE_SHEET).unwrap();
+            // 第一行成功；第二行合同名不存在 → 失败
+            ws.write_string(FIRST_DATA_ROW as u32, 0, good.as_str())
+                .unwrap();
+            ws.write_number(FIRST_DATA_ROW as u32, 5, 100.0).unwrap();
+            let bad = FIRST_DATA_ROW as u32 + 1;
+            ws.write_string(bad, 0, "不存在的合同XYZ").unwrap();
+            ws.write_number(bad, 5, 100.0).unwrap();
+            let chk = wb.add_worksheet();
+            chk.set_name(CHECK_SHEET).unwrap();
+            chk.write_string(0, 0, CHECK_MARK).unwrap();
+            wb.save(&path).unwrap();
+        }
+
+        let report = import(&mut conn, &path, "t").unwrap();
+        assert_eq!(report.imported, 1, "{:?}", report.failures);
+        assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+
+        // 两行各一条 IMPORT_ROW，都以批次号归组
+        let logs: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT detail FROM sys_audit_log \
+                     WHERE target_id = ?1 AND action = 'IMPORT_ROW' ORDER BY detail",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map([&report.batch_no], |r| r.get::<_, String>(0))
+                .unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(logs.len(), 2, "成功行与失败行各留一条逐行日志：{logs:?}");
+        assert!(
+            logs.iter()
+                .any(|d| d.contains("成功") && d.contains("已入账")),
+            "成功行应标记为已入账：{logs:?}"
+        );
+        assert!(
+            logs.iter()
+                .any(|d| d.contains("失败") && d.contains("不存在的合同")),
+            "失败行应带出原因：{logs:?}"
+        );
+        assert!(
+            logs.iter().all(|d| d.contains("指纹 BKIMP:")),
+            "每行都应带指纹：{logs:?}"
+        );
+        assert!(
+            logs.iter()
+                .all(|d| d.contains(&format!("批次 {}", report.batch_no))),
+            "每行都应带批次号：{logs:?}"
+        );
         let _ = std::fs::remove_file(&path);
     }
 

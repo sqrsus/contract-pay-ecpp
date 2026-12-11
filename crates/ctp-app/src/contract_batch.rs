@@ -541,6 +541,11 @@ where
         batch_no: batch_no.clone(),
         ..Default::default()
     };
+    let ctx = crate::batch::ImportBatchCtx {
+        batch_no: &batch_no,
+        file_label: &file_label,
+        operator,
+    };
     if let Err(e) = db::insert_audit_log(
         conn,
         "import",
@@ -564,6 +569,8 @@ where
         .saturating_sub(FIRST_DATA_ROW.saturating_sub(start_row))
         .max(1);
     let mut seen = 0usize;
+    // R-88：逐行日志写失败只累计，循环末尾统一告警；不回滚已提交的业务行
+    let mut row_log_fail = 0usize;
     for (i, row) in range.rows().enumerate() {
         let abs = start_row + i;
         if abs < FIRST_DATA_ROW {
@@ -571,11 +578,17 @@ where
         }
         seen += 1;
         progress(seen.min(total_rows), total_rows);
-        // 模板预置的空白行直接忽略，不计入统计
+        let line = abs + 1; // Excel 可见行号（从 1 起）
+        let fingerprint = crate::batch::row_fingerprint(row, line);
+        // 模板预置的空白行直接忽略，不计入统计，但留一条「忽略」痕迹便于中断回放
         if row_is_blank(row) {
+            if crate::batch::log_import_row(conn, &ctx, line, &fingerprint, "忽略", "空白行")
+                .is_err()
+            {
+                row_log_fail += 1;
+            }
             continue;
         }
-        let line = abs + 1; // Excel 可见行号（从 1 起）
 
         let outcome = (|| -> std::result::Result<(), String> {
             let name = cell(row, C_NAME);
@@ -667,9 +680,33 @@ where
         })();
 
         match outcome {
-            Ok(()) => report.imported += 1,
-            Err(message) => report.failures.push(ImportFailure { line, message }),
+            Ok(()) => {
+                // R-88：业务已提交（建档），此时才算成功
+                report.imported += 1;
+                if crate::batch::log_import_row(conn, &ctx, line, &fingerprint, "成功", "已建档")
+                    .is_err()
+                {
+                    row_log_fail += 1;
+                }
+            }
+            Err(message) => {
+                report.failures.push(ImportFailure {
+                    line,
+                    message: message.clone(),
+                });
+                if crate::batch::log_import_row(conn, &ctx, line, &fingerprint, "失败", &message)
+                    .is_err()
+                {
+                    row_log_fail += 1;
+                }
+            }
         }
+    }
+
+    if row_log_fail > 0 {
+        report.warn(format!(
+            "有 {row_log_fail} 行的逐行审计日志写入失败；本行业务已按结果处理，请按批次号 {batch_no} 核对"
+        ));
     }
 
     // 批次结束事件：统计与文件名、批次号一起留痕；写失败作为可见警告返回界面。
@@ -804,6 +841,41 @@ mod tests {
         .unwrap();
         assert_eq!(seen, vec![(1, 1)], "单行模板应回报一次 1/1");
         assert_eq!(report.imported, 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// R-88：合同导入的成功行也在业务提交后留 IMPORT_ROW 日志，
+    /// 含批次号 / 行号 / 指纹 / 结果；空白模板行单独标「忽略」。
+    #[test]
+    fn 合同导入逐行审计日志含批次号行号指纹() {
+        let mut conn = conn_with_fixture();
+        let path = temp_path("rowlogs");
+        workbook_with_row(&path, &full_row());
+        let report = import(&mut conn, &path, "t").unwrap();
+        assert_eq!(report.imported, 1, "{:?}", report.failures);
+
+        let logs: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT detail FROM sys_audit_log \
+                     WHERE target_id = ?1 AND action = 'IMPORT_ROW'",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map([&report.batch_no], |r| r.get::<_, String>(0))
+                .unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(logs.len(), 1, "一行数据应留一条逐行日志：{logs:?}");
+        assert!(
+            logs[0].contains("成功") && logs[0].contains("已建档"),
+            "{logs:?}"
+        );
+        assert!(logs[0].contains("指纹 BKIMP:"), "{logs:?}");
+        assert!(
+            logs[0].contains(&format!("批次 {}", report.batch_no)),
+            "{logs:?}"
+        );
         let _ = std::fs::remove_file(&path);
     }
 

@@ -256,6 +256,9 @@ pub struct App {
     pub db: Option<Connection>,
     pub db_path: String,
     pub init_error: Option<String>,
+    /// R-88：启动时结构校验的非阻断告警（如旧版视图列不齐）。表数据完整、
+    /// 程序继续启动，但在主界面常驻提示，避免用户一直不知道视图已落后于当前版本。
+    pub init_warning: Option<String>,
     /// R-39：只读查询失败时保留的一条可见警告；内容不变就不重复刷提示条。
     /// 顶栏上的「重试读取」会清掉它并重新载入全部视图数据。
     pub data_warning: Option<String>,
@@ -485,6 +488,7 @@ impl App {
             db: None,
             db_path: path.to_string_lossy().to_string(),
             init_error: None,
+            init_warning: None,
             data_warning: None,
             bg: None,
             summaries: Vec::new(),
@@ -593,6 +597,20 @@ impl App {
                 if let Err(e) = db::init_schema(&mut conn) {
                     app.init_error = Some(format!("建库失败：{e}"));
                     return app;
+                }
+                // R-88（P1）：init_schema 的 CREATE IF NOT EXISTS 会静默补表 / 补视图，
+                // 但不会给已有表补列。补完之后做只读结构校验：
+                // 缺表 / 缺列 → 阻止启动；旧视图列不齐 → 常驻告警但不阻止（分级见 db::verify_schema）。
+                match db::verify_schema(&conn) {
+                    Ok(warnings) => {
+                        if !warnings.is_empty() {
+                            app.init_warning = Some(warnings.join("\n"));
+                        }
+                    }
+                    Err(e) => {
+                        app.init_error = Some(format!("{e}"));
+                        return app;
+                    }
                 }
                 if let Err(e) = ctp_store::seed::seed_reference(&conn, "system") {
                     app.init_error = Some(format!("写入基础字典失败：{e}"));
@@ -1977,6 +1995,21 @@ impl eframe::App for App {
                         );
                     });
                     return;
+                }
+                // R-88：结构校验的非阻断告警（旧视图列不齐等）常驻提示，不遮住主界面
+                if let Some(w) = self.init_warning.clone() {
+                    let p = self.pal;
+                    widgets::card(&p).show(ui, |ui| {
+                        ui.label(
+                            RichText::new("数据库结构提示")
+                                .size(13.0)
+                                .strong()
+                                .color(p.warn),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(w).size(12.0).color(p.text));
+                    });
+                    ui.add_space(8.0);
                 }
                 screens::draw(self, ui);
             });

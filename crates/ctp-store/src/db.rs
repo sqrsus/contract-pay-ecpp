@@ -94,6 +94,100 @@ pub fn init_schema(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+/// 只读结构校验：确认现有库具备当前 DDL 定义的全部表与列；视图列不齐另行告警。
+///
+/// 与 `init_schema` 的分工：`CREATE IF NOT EXISTS` 会**静默补建**缺失的表 / 视图，
+/// 但不会给已有表补列，也不会更新已有视图的定义。因此必须在 `init_schema`
+/// 之后调用本函数，把「缺表 / 缺列」在启动时就暴露出来，而不是拖到某次业务读写
+/// 才失败、甚至让业务在半损坏的表上继续写。
+///
+/// **分级判定**（用户 2026-12-11 确认）：
+/// - 表缺失 / 表缺列 → 返回 `Err`，界面阻止启动。这是真正会让业务写坏的结构损坏。
+/// - 视图列不齐 → 作为 `Ok(Vec<String>)` 的警告返回，**不阻止启动**。
+///   原因：`CREATE VIEW IF NOT EXISTS` 无法更新已有视图，存量库（含 dist/data/ctp.db）
+///   普遍带旧版视图；视图只影响查询结果列、不影响表数据完整性，且历史库一直可正常打开，
+///   强行拦截会把正在使用的库挡在门外，违背「不破坏现有 ctp.db」基线。
+///
+/// 期望列集合不另写一份清单：在内存临时库上执行当前 `schema` 的 DDL，
+/// 用 `PRAGMA table_info` 读出的列就是唯一口径来源，DDL 改动自动生效。
+/// 只报**缺失**（库里少表 / 少列 / 视图少列），不报多余列——本软件不做迁移，
+/// 多余列不影响当前读写，不应把未来库误判为损坏。
+///
+/// 本函数不写任何数据：连接参数是 `&Connection`，全程只读 PRAGMA 与内存临时库。
+/// 返回值是「视图警告列表」；空列表表示表与视图都齐备。
+pub fn verify_schema(conn: &Connection) -> Result<Vec<String>> {
+    // 内存临时库按当前 DDL 重建一份「期望结构」，作为唯一口径来源
+    let expected = Connection::open_in_memory()?;
+    for (_, sql) in schema::table_statements() {
+        expected.execute_batch(sql)?;
+    }
+    for (_, sql) in schema::view_statements() {
+        expected.execute_batch(&sql)?;
+    }
+
+    // 表：库侧少表或少列都要报错。table_info 对不存在的对象返回空集，
+    // 因此「缺表」自然落入「期望列全部缺失」的分支。
+    let mut hard_problems: Vec<String> = Vec::new();
+    for (name, _) in schema::table_statements() {
+        diff_columns(&expected, conn, name, "表", &mut hard_problems)?;
+    }
+    if !hard_problems.is_empty() {
+        return Err(StoreError::Inconsistent(format!(
+            "数据库结构校验失败（{}）：{}。表结构不完整会导致业务写入异常，本软件不提供迁移，请备份后删除该库重新生成。",
+            schema::SCHEMA_VERSION,
+            hard_problems.join("；")
+        )));
+    }
+
+    // 视图：列为警告，不阻止启动（见上方分级说明）。
+    let mut view_warnings: Vec<String> = Vec::new();
+    for (name, _) in schema::view_statements() {
+        diff_columns(&expected, conn, name, "视图", &mut view_warnings)?;
+    }
+    if !view_warnings.is_empty() {
+        view_warnings.push(format!(
+            "以上视图定义与当前结构版本 {} 不一致（多为旧版视图未被 CREATE VIEW IF NOT EXISTS 更新）；\
+             表数据完整，程序继续启动。如需完全对齐视图，请备份后删除该库重新生成。",
+            schema::SCHEMA_VERSION
+        ));
+    }
+    Ok(view_warnings)
+}
+
+/// 比对单个对象的列：把实际库缺少的期望列写入 `problems`。
+fn diff_columns(
+    expected: &Connection,
+    actual: &Connection,
+    name: &str,
+    kind: &str,
+    problems: &mut Vec<String>,
+) -> Result<()> {
+    let want = table_columns(expected, name)?;
+    let got = table_columns(actual, name)?;
+    let missing: Vec<&str> = want
+        .iter()
+        .filter(|c| !got.iter().any(|g| g.eq_ignore_ascii_case(c)))
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        problems.push(format!("{kind} {name} 缺少 {}", missing.join(", ")));
+    }
+    Ok(())
+}
+
+/// 取对象（表或视图）的列名集合；对象不存在时返回空集。
+fn table_columns(conn: &Connection, name: &str) -> Result<Vec<String>> {
+    // name 来自 schema.rs 的编译期常量，非外部输入，直接拼进 PRAGMA 是安全的
+    let sql = format!("PRAGMA table_info({name})");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 pub fn get_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
     let v = conn
         .query_row(
@@ -235,6 +329,66 @@ fn prune_audit_log(conn: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R-88：正常库（含全部表与视图）校验通过，无警告。
+    #[test]
+    fn 结构校验对当前库通过() {
+        let mut conn = open_in_memory().unwrap();
+        init_schema(&mut conn).unwrap();
+        assert!(
+            verify_schema(&conn).unwrap().is_empty(),
+            "齐备的库不应有告警"
+        );
+    }
+
+    /// R-88：已有表缺列必须在启动时报错，并点名缺失列——这正是 CREATE IF NOT EXISTS
+    /// 补不了、旧库静默带伤的场景。
+    #[test]
+    fn 结构校验拦截缺列() {
+        let mut conn = open_in_memory().unwrap();
+        init_schema(&mut conn).unwrap();
+        conn.execute_batch("ALTER TABLE sys_meta DROP COLUMN version")
+            .unwrap();
+        let err = verify_schema(&conn).unwrap_err().to_string();
+        assert!(err.contains("sys_meta"), "错误应指出对象：{err}");
+        assert!(err.contains("version"), "错误应指出缺失列：{err}");
+        assert!(
+            err.contains("结构校验失败"),
+            "错误应给出可操作的提示：{err}"
+        );
+    }
+
+    /// R-88：旧视图列不齐只作警告、不阻止启动（与「缺表缺列阻止启动」分级）。
+    #[test]
+    fn 结构校验对旧视图只告警不拦截() {
+        let mut conn = open_in_memory().unwrap();
+        init_schema(&mut conn).unwrap();
+        // 用一个列大幅减少的同名视图替换，模拟旧版视图定义
+        conn.execute_batch(
+            "DROP VIEW v_payment_period; \
+             CREATE VIEW v_payment_period AS SELECT project_id FROM pay_payment",
+        )
+        .unwrap();
+        let warnings = verify_schema(&conn).unwrap();
+        assert!(
+            warnings.iter().any(|w| w.contains("v_payment_period")),
+            "告警应指出视图：{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("period_month")),
+            "告警应指出视图缺失列：{warnings:?}"
+        );
+    }
+
+    /// R-88：只报缺失、不报多余——库里多一列不应被误判为结构损坏。
+    #[test]
+    fn 结构校验容忍多余列() {
+        let mut conn = open_in_memory().unwrap();
+        init_schema(&mut conn).unwrap();
+        conn.execute_batch("ALTER TABLE sys_meta ADD COLUMN future_col TEXT")
+            .unwrap();
+        assert!(verify_schema(&conn).unwrap().is_empty());
+    }
 
     /// R-68（C5）：账目库必须是 FULL。WAL + NORMAL 只保证不损坏、不保证
     /// 掉电时最近已提交事务还在；这里钉住级别，防止日后被「优化」回 NORMAL。

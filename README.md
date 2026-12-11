@@ -3,10 +3,14 @@
 依据《工程合同台账与拨款管理平台_软件开发文档_v1.6》与其评审意见
 （`工程合同台账与拨款管理平台_软件开发文档_v1.6_评审意见.md`）落地的 Rust 实现。
 
-**程序版本：0.8.0**（对外简称 **0.8.0**；Cargo 要求 `MAJOR.MINOR.PATCH` 三段式，两段 `0.5` 不是合法版本号）。
+**程序版本：0.8.1**（对外简称 **0.8.1**；Cargo 要求 `MAJOR.MINOR.PATCH` 三段式，两段 `0.5` 不是合法版本号）。
 唯一版本源为根 `Cargo.toml` 的 `workspace.package.version`，四个 crate 均 `version.workspace = true` 继承，
-**界面底部状态栏、登录页底部、Excel 导出页脚**三处均由 `env!("CARGO_PKG_VERSION")` 自动取值（零硬编码），显示 `0.8.0`；
+**界面底部状态栏、登录页底部、Excel 导出页脚**三处均由 `env!("CARGO_PKG_VERSION")` 自动取值（零硬编码），显示 `0.8.1`；
 界面上的「结构版本」是另一套标签（`1.6.0-rv28`），未改表结构故保持不变。
+0.8.1 为审查意见修复（R-88）：启动时只读校验数据库结构——缺表 / 缺列阻止启动，
+旧视图列不齐仅常驻告警、不阻止启动（不写库、不迁移）；
+批量合同与批量拨款导入为每个处理行写 `IMPORT_ROW` 审计日志（含批次号 / Excel 行号 / 指纹 / 结果），
+便于中断后精确回放已提交范围。P2（启动期 `expect`）经核实定位不准，按确认口径未改。
 0.8.0 为结构重构（R-87）：仓储层按聚合拆为 `repository/` 子模块，弹窗拆为 `dialogs/outcome.rs` 与 `dialogs/forms.rs`，
 导航/状态栏工具拆为 `navigation.rs`，报表取数拆为 `service/reporting.rs`；四 crate 分层与所有对外路径保持不变。
 Release profile 启用 `strip = "symbols"` + `lto = "thin"` + `panic = "abort"`，同目标体积由 25,059,472 降至 15,605,672 字节（-37.7%）。
