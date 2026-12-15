@@ -505,7 +505,8 @@ impl App {
             report: None,
             schema_version: String::new(),
             search: String::new(),
-            status_filter: None,
+            // 台账默认筛选「履行中」（与下拉项同一枚举，仍可手动切回「全部状态」或「已关闭」）
+            status_filter: Some(ContractStatus::Performing),
             selected: None,
             detail: None,
             expanded_contract: None,
@@ -872,6 +873,10 @@ impl App {
         }
         // 写操作之后日志一定有新条目：置空快照让操作日志页下一帧重查
         self.log_key = None;
+        // 汇总统计页的缓存键不含数据版本；写操作后必须一并失效，否则页面与
+        // 「导出 Excel」会继续使用旧快照。下一帧按当前筛选条件重新查询。
+        self.summary_key = None;
+        self.summary = None;
         // R-85：合同集合变了，按 id 找合同的下标与台账整帧缓存都要跟着失效。
         // 索引按「当前 summaries」重建（查询失败时宏会保留旧值，索引与它保持一致）。
         self.summary_index = self
